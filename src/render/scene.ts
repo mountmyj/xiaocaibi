@@ -9,10 +9,14 @@ import {
   TEXT_LINE_HEIGHT,
 } from '../constants'
 import {
+  getElementCenter,
+  getElementCorners,
   getElementsBounds,
   getSelectedBounds,
   worldToScreen,
 } from '../lib/geometry'
+import { getCachedImage, loadImage } from '../lib/images'
+import { getTransformHandlePoints } from '../lib/transform'
 import { getFont } from '../lib/text'
 import type { Bounds, CanvasElement, Viewport } from '../types'
 
@@ -251,21 +255,61 @@ function drawText(
   context.restore()
 }
 
+function drawImageElement(
+  context: CanvasRenderingContext2D,
+  element: CanvasElement,
+  onAssetLoad?: () => void,
+): void {
+  const image = getCachedImage(element.imageSrc)
+  if (!image) {
+    if (element.imageSrc) {
+      void loadImage(element.imageSrc)
+        .then(() => onAssetLoad?.())
+        .catch(() => {})
+    }
+    return
+  }
+  context.save()
+  context.imageSmoothingEnabled = true
+  context.imageSmoothingQuality = 'high'
+  context.drawImage(
+    image,
+    element.x,
+    element.y,
+    element.width,
+    element.height,
+  )
+  context.restore()
+}
+
 function drawElement(
   context: CanvasRenderingContext2D,
   roughCanvas: RoughCanvas,
   element: CanvasElement,
   zoom: number,
+  onAssetLoad?: () => void,
 ): void {
+  const angle = element.rotation ?? 0
+  context.save()
+  if (angle) {
+    const center = getElementCenter(element)
+    context.translate(center.x, center.y)
+    context.rotate(angle)
+    context.translate(-center.x, -center.y)
+  }
+
   if (element.type === 'freedraw') {
     drawFreehand(context, element, zoom)
-    return
-  }
-  if (element.type === 'text') {
+  } else if (element.type === 'text') {
     drawText(context, element)
-    return
+  } else if (element.type === 'image') {
+    drawImageElement(context, element, onAssetLoad)
+  } else {
+    getDrawables(element, zoom).forEach((drawable) =>
+      roughCanvas.draw(drawable),
+    )
   }
-  getDrawables(element, zoom).forEach((drawable) => roughCanvas.draw(drawable))
+  context.restore()
 }
 
 function drawGrid(
@@ -301,21 +345,100 @@ function drawSelection(
   viewport: Viewport,
 ): void {
   if (selectedIds.length === 0) return
-  const bounds = getSelectedBounds(elements, selectedIds)
-  if (!bounds) return
-
   const zoom = viewport.zoom
-  const padding = 4 / zoom
+  const selected =
+    selectedIds.length === 1
+      ? elements.find((element) => element.id === selectedIds[0])
+      : undefined
+
   context.save()
   context.strokeStyle = '#4c6ef5'
   context.lineWidth = 1.5 / zoom
   context.setLineDash([6 / zoom, 4 / zoom])
-  context.strokeRect(
-    bounds.x - padding,
-    bounds.y - padding,
-    bounds.width + padding * 2,
-    bounds.height + padding * 2,
-  )
+
+  if (!selected) {
+    const bounds = getSelectedBounds(elements, selectedIds)
+    if (!bounds) {
+      context.restore()
+      return
+    }
+    const padding = 4 / zoom
+    context.strokeRect(
+      bounds.x - padding,
+      bounds.y - padding,
+      bounds.width + padding * 2,
+      bounds.height + padding * 2,
+    )
+    context.restore()
+    return
+  }
+
+  const corners = getElementCorners(selected)
+  context.beginPath()
+  context.moveTo(corners[0].x, corners[0].y)
+  for (let index = 1; index < corners.length; index += 1) {
+    context.lineTo(corners[index].x, corners[index].y)
+  }
+  context.closePath()
+  context.stroke()
+
+  const handles = getTransformHandlePoints(selected, zoom)
+  const rotateHandle = handles.find((item) => item.handle === 'rotate')
+  const topMiddle = {
+    x: (corners[0].x + corners[1].x) / 2,
+    y: (corners[0].y + corners[1].y) / 2,
+  }
+  if (rotateHandle) {
+    context.setLineDash([])
+    context.beginPath()
+    context.moveTo(topMiddle.x, topMiddle.y)
+    context.lineTo(rotateHandle.point.x, rotateHandle.point.y)
+    context.stroke()
+  }
+
+  const size = 7 / zoom
+  context.setLineDash([])
+  context.fillStyle = '#fffdf8'
+  context.lineWidth = 1.2 / zoom
+  for (const item of handles) {
+    if (item.handle === 'rotate') {
+      context.beginPath()
+      context.arc(item.point.x, item.point.y, size * 0.62, 0, Math.PI * 2)
+      context.fill()
+      context.stroke()
+      continue
+    }
+    context.fillRect(
+      item.point.x - size / 2,
+      item.point.y - size / 2,
+      size,
+      size,
+    )
+    context.strokeRect(
+      item.point.x - size / 2,
+      item.point.y - size / 2,
+      size,
+      size,
+    )
+  }
+
+  if (
+    selected.type === 'arrow' &&
+    (selected.startBinding || selected.endBinding)
+  ) {
+    const start = { x: selected.x, y: selected.y }
+    const end = {
+      x: selected.x + selected.width,
+      y: selected.y + selected.height,
+    }
+    context.fillStyle = '#4c6ef5'
+    for (const point of [start, end]) {
+      context.beginPath()
+      context.arc(point.x, point.y, 3 / zoom, 0, Math.PI * 2)
+      context.fill()
+    }
+  }
+
   context.restore()
 }
 
@@ -348,6 +471,7 @@ export interface RenderOptions {
   marquee?: Bounds | null
   hiddenIds?: string[]
   showGrid?: boolean
+  onAssetLoad?: () => void
 }
 
 export function renderCanvas(
@@ -364,6 +488,7 @@ export function renderCanvas(
     marquee = null,
     hiddenIds = [],
     showGrid = true,
+    onAssetLoad,
   } = options
 
   const pixelRatio = Math.min(window.devicePixelRatio || 1, 3)
@@ -396,10 +521,10 @@ export function renderCanvas(
   context.translate(viewport.scrollX, viewport.scrollY)
   context.scale(viewport.zoom, viewport.zoom)
   for (const element of visible) {
-    drawElement(context, roughCanvas, element, viewport.zoom)
+    drawElement(context, roughCanvas, element, viewport.zoom, onAssetLoad)
   }
   if (draft) {
-    drawElement(context, roughCanvas, draft, viewport.zoom)
+    drawElement(context, roughCanvas, draft, viewport.zoom, onAssetLoad)
   }
   drawSelection(context, visible, selectedIds, viewport)
   context.restore()
@@ -409,11 +534,20 @@ export function renderCanvas(
   }
 }
 
-export function renderElementsToCanvas(
+export async function renderElementsToCanvas(
   elements: CanvasElement[],
-): HTMLCanvasElement | null {
+): Promise<HTMLCanvasElement | null> {
   const bounds = getElementsBounds(elements)
   if (!bounds) return null
+
+  await Promise.all(
+    elements
+      .filter(
+        (element): element is CanvasElement & { imageSrc: string } =>
+          element.type === 'image' && Boolean(element.imageSrc),
+      )
+      .map((element) => loadImage(element.imageSrc).catch(() => null)),
+  )
 
   const padding = 40
   const contentWidth = Math.max(1, bounds.width) + padding * 2

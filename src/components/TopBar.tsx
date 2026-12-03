@@ -1,6 +1,11 @@
 import { useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
-import { fitViewport, getElementsBounds } from '../lib/geometry'
+import {
+  fitViewport,
+  getElementsBounds,
+  screenToWorld,
+} from '../lib/geometry'
+import { createImageElement, isImageFile } from '../lib/images'
 import { createSceneDocument, parseScene } from '../lib/scene'
 import { renderElementsToCanvas } from '../render/scene'
 import { useCanvasStore } from '../store/useCanvasStore'
@@ -38,7 +43,7 @@ export default function TopBar({ onExit }: { onExit: () => void }) {
 
   const handleClear = () => {
     if (useCanvasStore.getState().elements.length === 0) return
-    if (!window.confirm('确定清空当前画布吗？此操作不可撤销。')) return
+    if (!window.confirm('确定清空当前画布吗？清空后可以用 Ctrl/Cmd + Z 撤销。')) return
     clearCanvas()
   }
 
@@ -46,8 +51,27 @@ export default function TopBar({ onExit }: { onExit: () => void }) {
     const file = event.target.files?.[0]
     event.target.value = ''
     if (!file) return
-    if (file.size > 10 * 1024 * 1024) {
-      window.alert('文件太大，请选择 10MB 以内的 JSON 文件。')
+
+    if (isImageFile(file)) {
+      try {
+        const state = useCanvasStore.getState()
+        const center = screenToWorld(
+          { x: window.innerWidth / 2, y: window.innerHeight / 2 },
+          state.viewport,
+        )
+        const element = await createImageElement(file, center, state.style)
+        state.addElement(element)
+        state.setTool('select')
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : '无法读取这个图片'
+        window.alert(`导入图片失败：${message}`)
+      }
+      return
+    }
+
+    if (file.size > 50 * 1024 * 1024) {
+      window.alert('文件太大，请选择 50MB 以内的 JSON 文件。')
       return
     }
 
@@ -88,7 +112,7 @@ export default function TopBar({ onExit }: { onExit: () => void }) {
     downloadBlob(blob, `xiaocaibi-${timestamp()}.json`)
   }
 
-  const exportPng = () => {
+  const exportPng = async () => {
     const { elements } = useCanvasStore.getState()
     if (elements.length === 0) {
       window.alert('画布还是空的，先画点什么再导出吧。')
@@ -96,21 +120,26 @@ export default function TopBar({ onExit }: { onExit: () => void }) {
     }
 
     setExporting(true)
-    const canvas = renderElementsToCanvas(elements)
-    if (!canvas) {
-      setExporting(false)
-      window.alert('图片生成失败，请刷新页面后重试。')
-      return
-    }
+    try {
+      const canvas = await renderElementsToCanvas(elements)
+      if (!canvas) {
+        window.alert('图片生成失败，请刷新页面后重试。')
+        return
+      }
 
-    canvas.toBlob((blob) => {
-      setExporting(false)
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, 'image/png'),
+      )
       if (!blob) {
         window.alert('图片生成失败，请刷新页面后重试。')
         return
       }
       downloadBlob(blob, `xiaocaibi-${timestamp()}.png`)
-    }, 'image/png')
+    } catch {
+      window.alert('图片生成失败，请刷新页面后重试。')
+    } finally {
+      setExporting(false)
+    }
   }
 
   return (
@@ -133,7 +162,7 @@ export default function TopBar({ onExit }: { onExit: () => void }) {
         <input
           ref={fileInputRef}
           type="file"
-          accept=".json,application/json"
+          accept=".json,application/json,image/*"
           className="hidden"
           onChange={handleImportFile}
         />
@@ -141,7 +170,7 @@ export default function TopBar({ onExit }: { onExit: () => void }) {
           type="button"
           onClick={() => fileInputRef.current?.click()}
           className="flex h-10 items-center gap-1.5 px-3 text-xs transition hover:bg-stone-100 hover:text-ink sm:text-sm"
-          title="导入 JSON 画布"
+          title="导入 JSON 画布或图片"
         >
           <UploadIcon width={17} height={17} />
           <span className="hidden sm:inline">导入</span>

@@ -13,13 +13,25 @@ import {
 } from '../constants'
 import {
   getElementAtPoint,
+  getElementCenter,
   getElementsInBox,
   normalizeBounds,
   screenToWorld,
   worldToScreen,
 } from '../lib/geometry'
+import {
+  applyArrowBindings,
+  arrowHasExternalBinding,
+} from '../lib/bindings'
+import { createImageElement, isImageFile } from '../lib/images'
 import { recognizeFreehand } from '../lib/recognize'
 import { measureText } from '../lib/text'
+import {
+  getHandleAtPoint,
+  resizeElement,
+  rotateElement,
+  type ResizeHandle,
+} from '../lib/transform'
 import { renderCanvas } from '../render/scene'
 import { useCanvasStore } from '../store/useCanvasStore'
 import type {
@@ -69,11 +81,27 @@ interface MarqueeInteraction {
   baseSelection: string[]
 }
 
+interface ResizeInteraction {
+  mode: 'resize'
+  pointerId: number
+  handle: ResizeHandle
+  original: CanvasElement
+}
+
+interface RotateInteraction {
+  mode: 'rotate'
+  pointerId: number
+  startAngle: number
+  original: CanvasElement
+}
+
 type Interaction =
   | PanInteraction
   | DrawInteraction
   | MoveInteraction
   | MarqueeInteraction
+  | ResizeInteraction
+  | RotateInteraction
 
 interface TextEditing {
   id?: string
@@ -168,6 +196,7 @@ export default function CanvasBoard() {
   const [size, setSize] = useState({ width: 0, height: 0 })
   const [draft, setDraft] = useState<CanvasElement | null>(null)
   const [marquee, setMarquee] = useState<Bounds | null>(null)
+  const [assetVersion, setAssetVersion] = useState(0)
   const [editing, setEditing] = useState<TextEditing | null>(null)
   const [spacePressed, setSpacePressed] = useState(false)
   const [panning, setPanning] = useState(false)
@@ -190,6 +219,19 @@ export default function CanvasBoard() {
     if (!historyBatchActiveRef.current) return
     historyBatchActiveRef.current = false
     useCanvasStore.getState().endHistoryBatch()
+  }, [])
+
+  const addImageFile = useCallback(async (file: File, worldPoint: Point) => {
+    const state = useCanvasStore.getState()
+    try {
+      const element = await createImageElement(file, worldPoint, state.style)
+      useCanvasStore.getState().addElement(element)
+      useCanvasStore.getState().setTool('select')
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : '图片导入失败'
+      window.alert(`导入图片失败：${message}`)
+    }
   }, [])
 
   useLayoutEffect(() => {
@@ -223,6 +265,7 @@ export default function CanvasBoard() {
       draft,
       marquee,
       hiddenIds: editing?.id ? [editing.id] : [],
+      onAssetLoad: () => setAssetVersion((version) => version + 1),
     })
   }, [
     elements,
@@ -233,6 +276,7 @@ export default function CanvasBoard() {
     draft,
     marquee,
     editing?.id,
+    assetVersion,
   ])
 
   const openTextEditor = useCallback(
@@ -391,6 +435,7 @@ export default function CanvasBoard() {
           return
         }
         if (key === 'v') {
+          if (useCanvasStore.getState().clipboard.length === 0) return
           event.preventDefault()
           if (!interactionRef.current) {
             useCanvasStore.getState().pasteClipboard()
@@ -477,6 +522,26 @@ export default function CanvasBoard() {
     }
   }, [finishHistoryBatch, setDraftElement, setMarqueeBox, setTool])
 
+  useEffect(() => {
+    const handlePaste = (event: ClipboardEvent) => {
+      if (editingRef.current) return
+      if (document.querySelector('[data-modal-open="true"]')) return
+      const items = Array.from(event.clipboardData?.items ?? [])
+      const imageItem = items.find((item) => item.type.startsWith('image/'))
+      const file = imageItem?.getAsFile()
+      if (!file) return
+      event.preventDefault()
+      const viewport = useCanvasStore.getState().viewport
+      const point = screenToWorld(
+        { x: window.innerWidth / 2, y: window.innerHeight / 2 },
+        viewport,
+      )
+      void addImageFile(file, point)
+    }
+    window.addEventListener('paste', handlePaste)
+    return () => window.removeEventListener('paste', handlePaste)
+  }, [addImageFile])
+
   const getScreenPoint = useCallback(
     (clientX: number, clientY: number): Point => {
       const rect = canvasRef.current?.getBoundingClientRect()
@@ -528,6 +593,49 @@ export default function CanvasBoard() {
     }
 
     if (state.tool === 'select') {
+      if (state.selectedIds.length === 1) {
+        const selected = state.elements.find(
+          (element) => element.id === state.selectedIds[0],
+        )
+        const handle = selected
+          ? getHandleAtPoint(selected, worldPoint, state.viewport.zoom)
+          : null
+        if (selected && handle) {
+          event.preventDefault()
+          const original =
+            selected.type === 'arrow'
+              ? {
+                  ...selected,
+                  startBinding: undefined,
+                  endBinding: undefined,
+                }
+              : selected
+          state.beginHistoryBatch()
+          historyBatchActiveRef.current = true
+          if (handle === 'rotate') {
+            const center = getElementCenter(original)
+            interactionRef.current = {
+              mode: 'rotate',
+              pointerId: event.pointerId,
+              startAngle: Math.atan2(
+                worldPoint.y - center.y,
+                worldPoint.x - center.x,
+              ),
+              original,
+            }
+          } else {
+            interactionRef.current = {
+              mode: 'resize',
+              pointerId: event.pointerId,
+              handle,
+              original,
+            }
+          }
+          canvas.setPointerCapture(event.pointerId)
+          return
+        }
+      }
+
       const hit = getElementAtPoint(
         state.elements,
         worldPoint,
@@ -569,6 +677,25 @@ export default function CanvasBoard() {
           }
           state.beginHistoryBatch()
           historyBatchActiveRef.current = true
+          const movingSet = new Set(nextSelection)
+          const detachPatches = new Map<
+            string,
+            Partial<Omit<CanvasElement, 'id' | 'type'>>
+          >()
+          for (const element of state.elements) {
+            if (
+              movingSet.has(element.id) &&
+              arrowHasExternalBinding(element, movingSet)
+            ) {
+              detachPatches.set(element.id, {
+                startBinding: undefined,
+                endBinding: undefined,
+              })
+            }
+          }
+          if (detachPatches.size > 0) {
+            state.updateElements(detachPatches)
+          }
           canvas.setPointerCapture(event.pointerId)
         }
         return
@@ -640,6 +767,29 @@ export default function CanvasBoard() {
     }
 
     const worldPoint = screenToWorld(screenPoint, state.viewport)
+
+    if (interaction.mode === 'resize') {
+      const next = resizeElement(
+        interaction.original,
+        interaction.handle,
+        worldPoint,
+        event.shiftKey,
+      )
+      updateElements(new Map([[next.id, next]]))
+      return
+    }
+
+    if (interaction.mode === 'rotate') {
+      const next = rotateElement(
+        interaction.original,
+        worldPoint,
+        interaction.startAngle,
+        interaction.original.rotation ?? 0,
+        event.shiftKey,
+      )
+      updateElements(new Map([[next.id, next]]))
+      return
+    }
 
     if (interaction.mode === 'move') {
       let dx = worldPoint.x - interaction.startWorld.x
@@ -780,6 +930,13 @@ export default function CanvasBoard() {
             }
           }
         }
+        if (finalElement.type === 'arrow' && finalDraft.type === 'arrow') {
+          finalElement = applyArrowBindings(
+            finalElement,
+            useCanvasStore.getState().elements,
+            useCanvasStore.getState().viewport.zoom,
+          )
+        }
         addElement(finalElement)
         setSelected([])
       }
@@ -849,6 +1006,20 @@ export default function CanvasBoard() {
     }
   }, [])
 
+  const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
+    const files = Array.from(event.dataTransfer.files)
+    if (files.length === 0) return
+    event.preventDefault()
+    const file = files.find(isImageFile)
+    if (!file) return
+    const screenPoint = getScreenPoint(event.clientX, event.clientY)
+    const worldPoint = screenToWorld(
+      screenPoint,
+      useCanvasStore.getState().viewport,
+    )
+    void addImageFile(file, worldPoint)
+  }
+
   const handleDoubleClick = (
     event: React.MouseEvent<HTMLCanvasElement>,
   ) => {
@@ -893,6 +1064,13 @@ export default function CanvasBoard() {
     <div
       ref={wrapperRef}
       className="absolute inset-0 overflow-hidden bg-paper"
+      onDragOver={(event) => {
+        if (Array.from(event.dataTransfer.types).includes('Files')) {
+          event.preventDefault()
+          event.dataTransfer.dropEffect = 'copy'
+        }
+      }}
+      onDrop={handleDrop}
     >
       <canvas
         ref={canvasRef}

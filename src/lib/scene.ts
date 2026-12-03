@@ -7,8 +7,15 @@ import {
   ZOOM_MAX,
   ZOOM_MIN,
 } from '../constants'
-import type { CanvasElement, ElementType, SceneData, Viewport } from '../types'
-import { clamp } from './geometry'
+import type {
+  CanvasElement,
+  ElementBinding,
+  ElementType,
+  SceneData,
+  Viewport,
+} from '../types'
+import { syncBoundArrows } from './bindings'
+import { clamp, normalizeAngle } from './geometry'
 import { measureText } from './text'
 
 const ELEMENT_TYPES: ElementType[] = [
@@ -18,6 +25,7 @@ const ELEMENT_TYPES: ElementType[] = [
   'arrow',
   'freedraw',
   'text',
+  'image',
 ]
 
 const COLOR_PATTERN = /^(#[0-9a-f]{3,8}|transparent)$/i
@@ -41,6 +49,21 @@ function safeFontFamily(value: unknown): string {
   return typeof value === 'string' && FONT_FAMILIES.has(value)
     ? value
     : FONT_FAMILY
+}
+
+function parseBinding(value: unknown): ElementBinding | undefined {
+  if (!isRecord(value)) return undefined
+  if (typeof value.elementId !== 'string' || !value.elementId.trim()) {
+    return undefined
+  }
+  const anchorX = finiteNumber(value.anchorX, NaN)
+  const anchorY = finiteNumber(value.anchorY, NaN)
+  if (!Number.isFinite(anchorX) || !Number.isFinite(anchorY)) return undefined
+  return {
+    elementId: value.elementId.trim().slice(0, 120),
+    anchorX: clamp(anchorX, 0, 1),
+    anchorY: clamp(anchorY, 0, 1),
+  }
 }
 
 function makeId(index: number): string {
@@ -89,8 +112,16 @@ function sanitizeElement(
   const fontSize = clamp(
     finiteNumber(value.fontSize, DEFAULT_FONT_SIZE),
     8,
-    120,
+    240,
   )
+  const rotation = normalizeAngle(finiteNumber(value.rotation, 0))
+  const arrowBindings =
+    type === 'arrow'
+      ? {
+          startBinding: parseBinding(value.startBinding),
+          endBinding: parseBinding(value.endBinding),
+        }
+      : {}
   const base: CanvasElement = {
     id,
     type,
@@ -111,6 +142,29 @@ function sanitizeElement(
       3,
     ),
     seed: Math.max(1, Math.round(finiteNumber(value.seed, Math.random() * 1e9))),
+    ...(rotation ? { rotation } : {}),
+    ...arrowBindings,
+  }
+
+  if (type === 'image') {
+    const imageSrc = typeof value.imageSrc === 'string' ? value.imageSrc : ''
+    if (!imageSrc.startsWith('data:image/') || imageSrc.length > 12_000_000) {
+      return null
+    }
+    const left = Math.min(x, x + width)
+    const top = Math.min(y, y + height)
+    width = Math.abs(width)
+    height = Math.abs(height)
+    if (width < 1 || height < 1) return null
+    return {
+      ...base,
+      x: left,
+      y: top,
+      width,
+      height,
+      imageSrc,
+      fillColor: 'transparent',
+    }
   }
 
   if (type === 'text') {
@@ -218,7 +272,7 @@ export function parseScene(text: string): SceneData {
   }
 
   return {
-    elements,
+    elements: syncBoundArrows(elements),
     viewport: isRecord(raw) ? sanitizeViewport(raw.viewport) : undefined,
   }
 }

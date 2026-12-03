@@ -1,8 +1,17 @@
 import { ZOOM_MIN } from '../constants'
 import type { Bounds, CanvasElement, Point, Viewport } from '../types'
 
+const TWO_PI = Math.PI * 2
+
 export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
+}
+
+export function normalizeAngle(angle: number): number {
+  let next = angle % TWO_PI
+  if (next > Math.PI) next -= TWO_PI
+  if (next < -Math.PI) next += TWO_PI
+  return next
 }
 
 export function normalizeBounds(
@@ -19,8 +28,73 @@ export function normalizeBounds(
   }
 }
 
+export function rotatePoint(
+  point: Point,
+  center: Point,
+  angle: number,
+): Point {
+  if (angle === 0) return point
+  const cos = Math.cos(angle)
+  const sin = Math.sin(angle)
+  const dx = point.x - center.x
+  const dy = point.y - center.y
+  return {
+    x: center.x + dx * cos - dy * sin,
+    y: center.y + dx * sin + dy * cos,
+  }
+}
+
+/** 元素未旋转时的局部包围盒。 */
 export function getElementBounds(element: CanvasElement): Bounds {
   return normalizeBounds(element.x, element.y, element.width, element.height)
+}
+
+export function getElementCenter(element: CanvasElement): Point {
+  const bounds = getElementBounds(element)
+  return {
+    x: bounds.x + bounds.width / 2,
+    y: bounds.y + bounds.height / 2,
+  }
+}
+
+/** 元素的四个局部角点，按左上、右上、右下、左下排列；已应用 rotation。 */
+export function getElementCorners(element: CanvasElement): Point[] {
+  const bounds = getElementBounds(element)
+  const topLeft = { x: bounds.x, y: bounds.y }
+  const topRight = { x: bounds.x + bounds.width, y: bounds.y }
+  const bottomRight = {
+    x: bounds.x + bounds.width,
+    y: bounds.y + bounds.height,
+  }
+  const bottomLeft = { x: bounds.x, y: bounds.y + bounds.height }
+  const center = getElementCenter(element)
+  const angle = element.rotation ?? 0
+  return [topLeft, topRight, bottomRight, bottomLeft].map((corner) =>
+    rotatePoint(corner, center, angle),
+  )
+}
+
+/** 元素旋转后的轴对齐包围盒，用于导出、适配视口和框选。 */
+export function getElementAABB(element: CanvasElement): Bounds {
+  if (!element.rotation) return getElementBounds(element)
+  const corners = getElementCorners(element)
+  const xs = corners.map((point) => point.x)
+  const ys = corners.map((point) => point.y)
+  const minX = Math.min(...xs)
+  const minY = Math.min(...ys)
+  const maxX = Math.max(...xs)
+  const maxY = Math.max(...ys)
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY }
+}
+
+/** 把世界坐标点转换到元素未旋转的局部坐标系。 */
+export function toElementLocalPoint(
+  point: Point,
+  element: CanvasElement,
+): Point {
+  const angle = element.rotation ?? 0
+  if (!angle) return point
+  return rotatePoint(point, getElementCenter(element), -angle)
 }
 
 export function getElementsBounds(elements: CanvasElement[]): Bounds | null {
@@ -31,7 +105,7 @@ export function getElementsBounds(elements: CanvasElement[]): Bounds | null {
   let maxY = -Infinity
 
   for (const element of elements) {
-    const bounds = getElementBounds(element)
+    const bounds = getElementAABB(element)
     minX = Math.min(minX, bounds.x)
     minY = Math.min(minY, bounds.y)
     maxX = Math.max(maxX, bounds.x + bounds.width)
@@ -116,6 +190,7 @@ export function getElementAtPoint(
 
   for (let index = elements.length - 1; index >= 0; index -= 1) {
     const element = elements[index]
+    const localPoint = toElementLocalPoint(point, element)
     const bounds = getElementBounds(element)
     // strokeWidth 现在是屏幕像素，命中容差也要按缩放换算。
     const tolerance =
@@ -127,7 +202,7 @@ export function getElementAtPoint(
         x: element.x + element.width,
         y: element.y + element.height,
       }
-      if (distanceToSegment(point, start, end) <= tolerance) {
+      if (distanceToSegment(localPoint, start, end) <= tolerance) {
         return element
       }
       continue
@@ -136,7 +211,7 @@ export function getElementAtPoint(
     if (element.type === 'freedraw') {
       const points = element.points ?? []
       if (points.length < 2) {
-        if (isPointInBounds(point, inflateBounds(bounds, tolerance))) {
+        if (isPointInBounds(localPoint, inflateBounds(bounds, tolerance))) {
           return element
         }
         continue
@@ -150,14 +225,14 @@ export function getElementAtPoint(
           x: element.x + points[i][0],
           y: element.y + points[i][1],
         }
-        if (distanceToSegment(point, start, end) <= tolerance) {
+        if (distanceToSegment(localPoint, start, end) <= tolerance) {
           return element
         }
       }
       continue
     }
 
-    if (isPointInBounds(point, bounds)) {
+    if (isPointInBounds(localPoint, inflateBounds(bounds, tolerance))) {
       return element
     }
   }
@@ -170,7 +245,7 @@ export function getElementsInBox(
   box: Bounds,
 ): CanvasElement[] {
   return elements.filter((element) =>
-    boundsIntersect(getElementBounds(element), box),
+    boundsIntersect(getElementAABB(element), box),
   )
 }
 

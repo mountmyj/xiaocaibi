@@ -8,6 +8,11 @@ import {
   ZOOM_MIN,
 } from '../constants'
 import { clamp } from '../lib/geometry'
+import {
+  clearBindingsTo,
+  remapBindings,
+  syncBoundArrows,
+} from '../lib/bindings'
 import { loadSavedScene } from '../lib/storage'
 import { measureText } from '../lib/text'
 import type {
@@ -38,6 +43,8 @@ function cloneElement(element: CanvasElement): CanvasElement {
   return {
     ...element,
     points: element.points?.map(([x, y]) => [x, y] as [number, number]),
+    startBinding: element.startBinding ? { ...element.startBinding } : undefined,
+    endBinding: element.endBinding ? { ...element.endBinding } : undefined,
   }
 }
 
@@ -109,21 +116,28 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
     })),
 
   updateElements: (updates) =>
-    set((state) => ({
-      history: nextHistory(state),
-      elements: state.elements.map((element) => {
+    set((state) => {
+      const nextElements = state.elements.map((element) => {
         const patch = updates.get(element.id)
         return patch ? { ...element, ...patch } : element
-      }),
-    })),
+      })
+      return {
+        history: nextHistory(state),
+        elements: syncBoundArrows(nextElements),
+      }
+    }),
 
   deleteSelected: () =>
     set((state) => {
       if (state.selectedIds.length === 0) return {}
       const selected = new Set(state.selectedIds)
+      const removedIds = new Set(state.selectedIds)
+      const remaining = state.elements.filter(
+        (element) => !selected.has(element.id),
+      )
       return {
         history: nextHistory(state),
-        elements: state.elements.filter((element) => !selected.has(element.id)),
+        elements: clearBindingsTo(remaining, removedIds),
         selectedIds: [],
       }
     }),
@@ -133,7 +147,10 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
       if (!state.elements.some((element) => element.id === id)) return {}
       return {
         history: nextHistory(state),
-        elements: state.elements.filter((element) => element.id !== id),
+        elements: clearBindingsTo(
+          state.elements.filter((element) => element.id !== id),
+          new Set([id]),
+        ),
         selectedIds: state.selectedIds.filter(
           (selectedId) => selectedId !== id,
         ),
@@ -215,7 +232,7 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
   replaceScene: (scene) =>
     set((state) => ({
       history: nextHistory(state),
-      elements: scene.elements,
+      elements: syncBoundArrows(scene.elements),
       viewport: scene.viewport ?? state.viewport,
       selectedIds: [],
       tool: 'select',
@@ -277,16 +294,22 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
     const offset =
       (24 * (state.clipboardPasteCount + 1)) /
       Math.max(ZOOM_MIN, state.viewport.zoom)
-    const copies = state.clipboard.map((element) => ({
-      ...cloneElement(element),
-      id: makeId(),
-      x: element.x + offset,
-      y: element.y + offset,
-    }))
+    const idMap = new Map<string, string>()
+    const copies = state.clipboard.map((element) => {
+      const id = makeId()
+      idMap.set(element.id, id)
+      return {
+        ...cloneElement(element),
+        id,
+        x: element.x + offset,
+        y: element.y + offset,
+      }
+    })
+    const remapped = remapBindings(copies, idMap)
 
     set((current) => ({
       history: nextHistory(current),
-      elements: [...current.elements, ...copies],
+      elements: syncBoundArrows([...current.elements, ...remapped]),
       selectedIds: copies.map((element) => element.id),
       tool: 'select',
       clipboardPasteCount: current.clipboardPasteCount + 1,
