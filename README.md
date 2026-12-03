@@ -1,8 +1,10 @@
-# 小彩笔
+# 小彩笔 · Xiaocaibi
+
+A minimal, hand-drawn infinite whiteboard for sketching, diagramming and visual thinking.
 
 一个极简的、手绘风格的无界白板。React + TypeScript + Vite + HTML5 Canvas + Rough.js + perfect-freehand + Zustand + Tailwind CSS。支持箭头吸附绑定、元素缩放/旋转和图片导入。
 
-详细文档：[使用文档](docs/使用文档.md) · [交接文档](docs/交接文档.md)
+[Live demo](https://mountmyj.github.io/xiaocaibi/) · [Usage docs](docs/使用文档.md) · [Handoff notes](docs/交接文档.md)
 
 ![小彩笔界面预览](docs/preview.png)
 
